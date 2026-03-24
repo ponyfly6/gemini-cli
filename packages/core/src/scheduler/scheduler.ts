@@ -232,7 +232,8 @@ export class Scheduler {
         return;
       }
 
-      signal.addEventListener('abort', abortHandler, { once: true });
+      // Fix: Don't use { once: true } since we need to manually remove the listener
+      signal.addEventListener('abort', abortHandler);
 
       this.requestQueue.push({
         requests,

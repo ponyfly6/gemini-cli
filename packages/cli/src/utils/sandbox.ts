@@ -158,73 +158,83 @@ export async function start_sandbox(
       let proxyProcess: ChildProcess | undefined = undefined;
       let sandboxProcess: ChildProcess | undefined = undefined;
       const sandboxEnv = { ...process.env };
-      if (proxyCommand) {
-        const proxy =
-          process.env['HTTPS_PROXY'] ||
-          process.env['https_proxy'] ||
-          process.env['HTTP_PROXY'] ||
-          process.env['http_proxy'] ||
-          'http://localhost:8877';
-        sandboxEnv['HTTPS_PROXY'] = proxy;
-        sandboxEnv['https_proxy'] = proxy; // lower-case can be required, e.g. for curl
-        sandboxEnv['HTTP_PROXY'] = proxy;
-        sandboxEnv['http_proxy'] = proxy;
-        const noProxy = process.env['NO_PROXY'] || process.env['no_proxy'];
-        if (noProxy) {
-          sandboxEnv['NO_PROXY'] = noProxy;
-          sandboxEnv['no_proxy'] = noProxy;
-        }
-        proxyProcess = spawn(proxyCommand, {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          shell: true,
-          detached: true,
-        });
-        // install handlers to stop proxy on exit/signal
-        const stopProxy = () => {
-          debugLogger.log('stopping proxy ...');
-          if (proxyProcess?.pid) {
-            process.kill(-proxyProcess.pid, 'SIGTERM');
-          }
-        };
-        process.off('exit', stopProxy);
-        process.on('exit', stopProxy);
-        process.off('SIGINT', stopProxy);
-        process.on('SIGINT', stopProxy);
-        process.off('SIGTERM', stopProxy);
-        process.on('SIGTERM', stopProxy);
+      let stopProxy: (() => void) | undefined = undefined;
 
-        // commented out as it disrupts ink rendering
-        // proxyProcess.stdout?.on('data', (data) => {
-        //   console.info(data.toString());
-        // });
-        proxyProcess.stderr?.on('data', (data) => {
-          debugLogger.debug(`[PROXY STDERR]: ${data.toString().trim()}`);
-        });
-        proxyProcess.on('close', (code, signal) => {
-          if (sandboxProcess?.pid) {
-            process.kill(-sandboxProcess.pid, 'SIGTERM');
+      try {
+        if (proxyCommand) {
+          const proxy =
+            process.env['HTTPS_PROXY'] ||
+            process.env['https_proxy'] ||
+            process.env['HTTP_PROXY'] ||
+            process.env['http_proxy'] ||
+            'http://localhost:8877';
+          sandboxEnv['HTTPS_PROXY'] = proxy;
+          sandboxEnv['https_proxy'] = proxy; // lower-case can be required, e.g. for curl
+          sandboxEnv['HTTP_PROXY'] = proxy;
+          sandboxEnv['http_proxy'] = proxy;
+          const noProxy = process.env['NO_PROXY'] || process.env['no_proxy'];
+          if (noProxy) {
+            sandboxEnv['NO_PROXY'] = noProxy;
+            sandboxEnv['no_proxy'] = noProxy;
           }
-          throw new FatalSandboxError(
-            `Proxy command '${proxyCommand}' exited with code ${code}, signal ${signal}`,
+          proxyProcess = spawn(proxyCommand, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            shell: true,
+            detached: true,
+          });
+          // install handlers to stop proxy on exit/signal
+          stopProxy = () => {
+            debugLogger.log('stopping proxy ...');
+            if (proxyProcess?.pid) {
+              process.kill(-proxyProcess.pid, 'SIGTERM');
+            }
+          };
+          process.off('exit', stopProxy);
+          process.on('exit', stopProxy);
+          process.off('SIGINT', stopProxy);
+          process.on('SIGINT', stopProxy);
+          process.off('SIGTERM', stopProxy);
+          process.on('SIGTERM', stopProxy);
+
+          // commented out as it disrupts ink rendering
+          // proxyProcess.stdout?.on('data', (data) => {
+          //   console.info(data.toString());
+          // });
+          proxyProcess.stderr?.on('data', (data) => {
+            debugLogger.debug(`[PROXY STDERR]: ${data.toString().trim()}`);
+          });
+          proxyProcess.on('close', (code, signal) => {
+            if (sandboxProcess?.pid) {
+              process.kill(-sandboxProcess.pid, 'SIGTERM');
+            }
+            throw new FatalSandboxError(
+              `Proxy command '${proxyCommand}' exited with code ${code}, signal ${signal}`,
+            );
+          });
+          debugLogger.log('waiting for proxy to start ...');
+          await execAsync(
+            `until timeout 0.25 curl -s http://localhost:8877; do sleep 0.25; done`,
           );
+        }
+        // spawn child and let it inherit stdio
+        process.stdin.pause();
+        sandboxProcess = spawn(config.command, args, {
+          stdio: 'inherit',
         });
-        debugLogger.log('waiting for proxy to start ...');
-        await execAsync(
-          `until timeout 0.25 curl -s http://localhost:8877; do sleep 0.25; done`,
-        );
+        return await new Promise((resolve, reject) => {
+          sandboxProcess?.on('error', reject);
+          sandboxProcess?.on('close', (code) => {
+            process.stdin.resume();
+            resolve(code ?? 1);
+          });
+        });
+      } finally {
+        // Clean up proxy process if sandbox process was never created
+        // (sandbox process will clean up proxy when it exits)
+        if (!sandboxProcess?.pid && stopProxy) {
+          stopProxy();
+        }
       }
-      // spawn child and let it inherit stdio
-      process.stdin.pause();
-      sandboxProcess = spawn(config.command, args, {
-        stdio: 'inherit',
-      });
-      return await new Promise((resolve, reject) => {
-        sandboxProcess?.on('error', reject);
-        sandboxProcess?.on('close', (code) => {
-          process.stdin.resume();
-          resolve(code ?? 1);
-        });
-      });
     }
 
     if (config.command === 'lxc') {
@@ -706,97 +716,106 @@ export async function start_sandbox(
     // start and set up proxy if GEMINI_SANDBOX_PROXY_COMMAND is set
     let proxyProcess: ChildProcess | undefined = undefined;
     let sandboxProcess: ChildProcess | undefined = undefined;
+    let stopProxy: (() => void) | undefined = undefined;
 
-    if (proxyCommand) {
-      // run proxyCommand in its own container
-      // build args array to prevent command injection
-      const proxyContainerArgs = [
-        'run',
-        '--rm',
-        '--init',
-        ...(userFlag ? userFlag.split(' ') : []),
-        '--name',
-        SANDBOX_PROXY_NAME,
-        '--network',
-        SANDBOX_PROXY_NAME,
-        '-p',
-        '8877:8877',
-        '-v',
-        `${process.cwd()}:${workdir}`,
-        '--workdir',
-        workdir,
-        image,
-        // proxyCommand may be a shell string, so parse it into tokens safely
-        ...parse(proxyCommand, process.env).filter(
-          (f): f is string => typeof f === 'string',
-        ),
-      ];
+    try {
+      if (proxyCommand) {
+        // run proxyCommand in its own container
+        // build args array to prevent command injection
+        const proxyContainerArgs = [
+          'run',
+          '--rm',
+          '--init',
+          ...(userFlag ? userFlag.split(' ') : []),
+          '--name',
+          SANDBOX_PROXY_NAME,
+          '--network',
+          SANDBOX_PROXY_NAME,
+          '-p',
+          '8877:8877',
+          '-v',
+          `${process.cwd()}:${workdir}`,
+          '--workdir',
+          workdir,
+          image,
+          // proxyCommand may be a shell string, so parse it into tokens safely
+          ...parse(proxyCommand, process.env).filter(
+            (f): f is string => typeof f === 'string',
+          ),
+        ];
 
-      proxyProcess = spawn(command, proxyContainerArgs, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        shell: false, // <-- no shell; args are passed directly
-        detached: true,
-      });
-      // install handlers to stop proxy on exit/signal
-      const stopProxy = () => {
-        debugLogger.log('stopping proxy container ...');
-        execSync(`${command} rm -f ${SANDBOX_PROXY_NAME}`);
-      };
-      process.off('exit', stopProxy);
-      process.on('exit', stopProxy);
-      process.off('SIGINT', stopProxy);
-      process.on('SIGINT', stopProxy);
-      process.off('SIGTERM', stopProxy);
-      process.on('SIGTERM', stopProxy);
+        proxyProcess = spawn(command, proxyContainerArgs, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          shell: false, // <-- no shell; args are passed directly
+          detached: true,
+        });
+        // install handlers to stop proxy on exit/signal
+        stopProxy = () => {
+          debugLogger.log('stopping proxy container ...');
+          execSync(`${command} rm -f ${SANDBOX_PROXY_NAME}`);
+        };
+        process.off('exit', stopProxy);
+        process.on('exit', stopProxy);
+        process.off('SIGINT', stopProxy);
+        process.on('SIGINT', stopProxy);
+        process.off('SIGTERM', stopProxy);
+        process.on('SIGTERM', stopProxy);
 
-      // commented out as it disrupts ink rendering
-      // proxyProcess.stdout?.on('data', (data) => {
-      //   console.info(data.toString());
-      // });
-      proxyProcess.stderr?.on('data', (data) => {
-        debugLogger.debug(`[PROXY STDERR]: ${data.toString().trim()}`);
-      });
-      proxyProcess.on('close', (code, signal) => {
-        if (sandboxProcess?.pid) {
-          process.kill(-sandboxProcess.pid, 'SIGTERM');
-        }
-        throw new FatalSandboxError(
-          `Proxy container command '${command} ${proxyContainerArgs.join(' ')}' exited with code ${code}, signal ${signal}`,
-        );
-      });
-      debugLogger.log('waiting for proxy to start ...');
-      await execAsync(
-        `until timeout 0.25 curl -s http://localhost:8877; do sleep 0.25; done`,
-      );
-      // connect proxy container to sandbox network
-      // (workaround for older versions of docker that don't support multiple --network args)
-      await execAsync(
-        `${command} network connect ${SANDBOX_NETWORK_NAME} ${SANDBOX_PROXY_NAME}`,
-      );
-    }
-
-    // spawn child and let it inherit stdio
-    process.stdin.pause();
-    sandboxProcess = spawn(command, args, {
-      stdio: 'inherit',
-    });
-
-    return await new Promise<number>((resolve, reject) => {
-      sandboxProcess.on('error', (err) => {
-        coreEvents.emitFeedback('error', 'Sandbox process error', err);
-        reject(err);
-      });
-
-      sandboxProcess?.on('close', (code, signal) => {
-        process.stdin.resume();
-        if (code !== 0 && code !== null) {
-          debugLogger.log(
-            `Sandbox process exited with code: ${code}, signal: ${signal}`,
+        // commented out as it disrupts ink rendering
+        // proxyProcess.stdout?.on('data', (data) => {
+        //   console.info(data.toString());
+        // });
+        proxyProcess.stderr?.on('data', (data) => {
+          debugLogger.debug(`[PROXY STDERR]: ${data.toString().trim()}`);
+        });
+        proxyProcess.on('close', (code, signal) => {
+          if (sandboxProcess?.pid) {
+            process.kill(-sandboxProcess.pid, 'SIGTERM');
+          }
+          throw new FatalSandboxError(
+            `Proxy container command '${command} ${proxyContainerArgs.join(' ')}' exited with code ${code}, signal ${signal}`,
           );
-        }
-        resolve(code ?? 1);
+        });
+        debugLogger.log('waiting for proxy to start ...');
+        await execAsync(
+          `until timeout 0.25 curl -s http://localhost:8877; do sleep 0.25; done`,
+        );
+        // connect proxy container to sandbox network
+        // (workaround for older versions of docker that don't support multiple --network args)
+        await execAsync(
+          `${command} network connect ${SANDBOX_NETWORK_NAME} ${SANDBOX_PROXY_NAME}`,
+        );
+      }
+
+      // spawn child and let it inherit stdio
+      process.stdin.pause();
+      sandboxProcess = spawn(command, args, {
+        stdio: 'inherit',
       });
-    });
+
+      return await new Promise<number>((resolve, reject) => {
+        sandboxProcess.on('error', (err) => {
+          coreEvents.emitFeedback('error', 'Sandbox process error', err);
+          reject(err);
+        });
+
+        sandboxProcess?.on('close', (code, signal) => {
+          process.stdin.resume();
+          if (code !== 0 && code !== null) {
+            debugLogger.log(
+              `Sandbox process exited with code: ${code}, signal: ${signal}`,
+            );
+          }
+          resolve(code ?? 1);
+        });
+      });
+    } finally {
+      // Clean up proxy process if sandbox process was never created
+      // (sandbox process will clean up proxy when it exits)
+      if (!sandboxProcess?.pid && stopProxy) {
+        stopProxy();
+      }
+    }
   } finally {
     patcher.cleanup();
   }

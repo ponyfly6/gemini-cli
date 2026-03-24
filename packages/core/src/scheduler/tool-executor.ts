@@ -145,17 +145,12 @@ export class ToolExecutor {
           }
         } catch (executionError: unknown) {
           spanMetadata.error = executionError;
-          const abortedByError =
-            isAbortError(executionError) ||
-            (executionError instanceof Error &&
-              executionError.message.includes('Operation cancelled by user'));
+          const abortedByError = isAbortError(executionError);
 
           if (signal.aborted || abortedByError) {
             completedToolCall = await this.createCancelledResult(
               call,
-              isAbortError(executionError)
-                ? 'Operation cancelled.'
-                : 'User cancelled tool execution.',
+              'User cancelled tool execution.',
             );
           } else {
             const error =
