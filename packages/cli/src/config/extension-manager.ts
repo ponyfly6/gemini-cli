@@ -1002,8 +1002,48 @@ Would you like to attempt to install via "git clone" instead?`,
     extension: GeminiCLIExtension,
   ): Promise<void> {
     const extensionDir = extension.path;
-    await this.unloadExtension(extension);
-    await this.loadExtension(extensionDir);
+    const extensionName = extension.name;
+
+    try {
+      await this.unloadExtension(extension);
+    } catch (error) {
+      // If unloading fails, the extension may be in an inconsistent state.
+      // We should not proceed to load it again to avoid compounding the error.
+      throw new Error(
+        `Failed to unload extension "${extensionName}" during restart: ${getErrorMessage(error)}. ` +
+          `The extension was not reloaded to avoid further issues.`,
+      );
+    }
+
+    try {
+      await this.loadExtension(extensionDir);
+    } catch (error) {
+      // If loading fails after successful unload, we need to attempt to restore
+      // the original extension state by re-adding it to the loaded extensions list.
+      // This ensures we don't lose track of the extension even if the reload fails.
+      try {
+        // Check if extension is still in the list
+        const extensionExists = this.getExtensions().some(
+          (ext) => ext.name === extensionName,
+        );
+        if (!extensionExists) {
+          // Add the extension back to maintain consistency
+          this.loadedExtensions = [...this.getExtensions(), extension];
+          debugLogger.warn(
+            `Extension "${extensionName}" was re-added to the loaded extensions list after failed reload.`,
+          );
+        }
+      } catch (restoreError) {
+        debugLogger.error(
+          `Failed to restore extension state after failed reload of "${extensionName}": ${getErrorMessage(restoreError)}`,
+        );
+      }
+
+      throw new Error(
+        `Failed to reload extension "${extensionName}" after successful unload: ${getErrorMessage(error)}. ` +
+          `The extension may not be running correctly.`,
+      );
+    }
   }
 
   /**

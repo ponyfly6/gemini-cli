@@ -697,4 +697,97 @@ describe('ExtensionManager', () => {
       );
     });
   });
+
+  describe('restartExtension', () => {
+    it('should restart an extension successfully', async () => {
+      const extName = 'restart-test-ext';
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: extName,
+        version: '1.0.0',
+      });
+
+      await extensionManager.loadExtensions();
+      const extension = extensionManager
+        .getExtensions()
+        .find((e) => e.name === extName)!;
+
+      expect(extension).toBeDefined();
+
+      // Restart the extension
+      await extensionManager.restartExtension(extension);
+
+      // Verify extension is still loaded and has same ID
+      const reloadedExtension = extensionManager
+        .getExtensions()
+        .find((e) => e.name === extName)!;
+      expect(reloadedExtension).toBeDefined();
+      expect(reloadedExtension.id).toBe(extension.id);
+    });
+
+    it('should not load extension after unload failure', async () => {
+      const extName = 'restart-fail-ext';
+      const extensionPath = path.join(userExtensionsDir, extName);
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: extName,
+        version: '1.0.0',
+      });
+
+      await extensionManager.loadExtensions();
+      const extension = extensionManager
+        .getExtensions()
+        .find((e) => e.name === extName)!;
+
+      // Mock unloadExtension to throw an error
+      vi.spyOn(extensionManager as any, 'unloadExtension')
+        .mockRejectedValue(new Error('Unload failed'));
+
+      // Attempt to restart - should throw and not proceed to load
+      await expect(extensionManager.restartExtension(extension)).rejects.toThrow(
+        'Failed to unload extension "restart-fail-ext" during restart: Unload failed. ' +
+          'The extension was not reloaded to avoid further issues.',
+      );
+
+      // Verify that loadExtension was never called - spy already declared above
+      expect(loadSpy).not.toHaveBeenCalled();
+
+      // Extension should still be in the list (not unloaded)
+      expect(extensionManager.getExtensions().some((e) => e.name === extName)).toBe(true);
+
+      unloadSpy.mockRestore();
+      loadSpy.mockRestore();
+    });
+
+    it('should attempt to restore extension state after load failure', async () => {
+      const extName = 'restore-fail-ext';
+      const extensionPath = path.join(userExtensionsDir, extName);
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: extName,
+        version: '1.0.0',
+      });
+
+      await extensionManager.loadExtensions();
+      const extension = extensionManager
+        .getExtensions()
+        .find((e) => e.name === extName)!;
+
+      // Mock loadExtension to throw an error
+      const loadSpy = vi
+        .spyOn(extensionManager, 'loadExtension')
+        .mockRejectedValue(new Error('Load failed'));
+
+      // Attempt to restart - should throw after attempting to restore
+      await expect(extensionManager.restartExtension(extension)).rejects.toThrow(
+        'Failed to reload extension "restore-fail-ext" after successful unload: Load failed. ' +
+          'The extension may not be running correctly.',
+      );
+
+      // Extension should be restored to the list after the failed load
+      expect(extensionManager.getExtensions().some((e) => e.name === extName)).toBe(true);
+
+      loadSpy.mockRestore();
+    });
+  });
 });

@@ -692,6 +692,136 @@ describe('sandbox', () => {
         await expect(start_sandbox(config)).rejects.toThrow(/not found/);
       });
     });
+
+    it('should clean up proxy if sandbox fails to start (Docker)', async () => {
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'docker',
+        image: 'gemini-cli-sandbox',
+      });
+      process.env['GEMINI_SANDBOX_PROXY_COMMAND'] = 'some-proxy-command';
+
+      // Mock image check to return true
+      interface MockProcessWithStdout extends EventEmitter {
+        stdout: EventEmitter;
+      }
+      const mockImageCheckProcess = new EventEmitter() as MockProcessWithStdout;
+      mockImageCheckProcess.stdout = new EventEmitter();
+      vi.mocked(spawn).mockImplementationOnce(() => {
+        setTimeout(() => {
+          mockImageCheckProcess.stdout.emit('data', Buffer.from('image-id'));
+          mockImageCheckProcess.emit('close', 0);
+        }, 1);
+        return mockImageCheckProcess as unknown as ReturnType<typeof spawn>;
+      });
+
+      // Mock proxy container
+      const mockProxyProcess = new EventEmitter() as unknown as ReturnType<
+        typeof spawn
+      >;
+      mockProxyProcess.on = vi.fn().mockImplementation((event, cb) => {
+        if (event === 'close') {
+          // Proxy closes normally in this test
+          setTimeout(() => cb(0), 10);
+        }
+        return mockProxyProcess;
+      });
+
+      // Mock sandbox process that fails
+      const mockSandboxProcess = new EventEmitter() as unknown as ReturnType<
+        typeof spawn
+      >;
+      mockSandboxProcess.on = vi.fn().mockImplementation((event, cb) => {
+        if (event === 'error') {
+          // Simulate sandbox spawn error
+          setTimeout(() => cb(new Error('Spawn failed')), 10);
+        }
+        return mockSandboxProcess;
+      });
+
+      let callCount = 0;
+      vi.mocked(spawn).mockImplementation((cmd, args) => {
+        callCount++;
+        if (callCount === 1) {
+          // Image check
+          return mockImageCheckProcess as unknown as ReturnType<typeof spawn>;
+        } else if (callCount === 2) {
+          // Proxy container spawn
+          return mockProxyProcess;
+        } else if (callCount === 3) {
+          // Sandbox container spawn
+          return mockSandboxProcess;
+        }
+        return new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      });
+
+      await expect(start_sandbox(config)).rejects.toThrow('Spawn failed');
+
+      // Verify that proxy cleanup was attempted via execSync
+      expect(execSync).toHaveBeenCalledWith(
+        expect.stringContaining('rm -f gemini-cli-sandbox-proxy'),
+        expect.any(Object),
+      );
+    });
+
+    it('should clean up proxy if sandbox fails to start (macOS)', async () => {
+      vi.mocked(os.platform).mockReturnValue('darwin');
+      const config: SandboxConfig = createMockSandboxConfig({
+        command: 'sandbox-exec',
+        image: 'some-image',
+      });
+      process.env['GEMINI_SANDBOX_PROXY_COMMAND'] = 'some-proxy-command';
+
+      interface MockProcess extends EventEmitter {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+      }
+      const mockProxyProcess = new EventEmitter() as MockProcess;
+      mockProxyProcess.stdout = new EventEmitter();
+      mockProxyProcess.stderr = new EventEmitter();
+
+      // Mock sandbox process that fails
+      const mockSandboxProcess = new EventEmitter() as unknown as ReturnType<
+        typeof spawn
+      >;
+      mockSandboxProcess.on = vi.fn().mockImplementation((event, cb) => {
+        if (event === 'error') {
+          // Simulate sandbox spawn error
+          setTimeout(() => cb(new Error('Spawn failed')), 10);
+        }
+        return mockSandboxProcess;
+      });
+
+      let callCount = 0;
+      vi.mocked(spawn).mockImplementation((cmd, args) => {
+        callCount++;
+        if (callCount === 1) {
+          // Proxy spawn
+          return mockProxyProcess as unknown as ReturnType<typeof spawn>;
+        } else if (callCount === 2) {
+          // Sandbox spawn
+          return mockSandboxProcess;
+        }
+        return new EventEmitter() as unknown as ReturnType<typeof spawn>;
+      });
+
+      // Mock process.kill to track if it was called
+      const originalKill = process.kill;
+      const mockKill = vi.fn();
+      (process as any).kill = mockKill;
+
+      try {
+        await expect(start_sandbox(config)).rejects.toThrow('Spawn failed');
+
+        // Verify that process.kill was called with SIGTERM to clean up proxy
+        expect(mockKill).toHaveBeenCalledWith(
+          expect.any(Number),
+          'SIGTERM',
+        );
+      } finally {
+        // Restore original process.kill
+        (process as any).kill = originalKill;
+      }
+    });
   });
 
   describe('gVisor (runsc)', () => {
